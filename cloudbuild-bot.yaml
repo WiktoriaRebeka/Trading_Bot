@@ -34,6 +34,8 @@ steps:
     - 'trading-bot-runner@$PROJECT_ID.iam.gserviceaccount.com'
     # ETAP 2: MSI handluje (Limit GTC + SL), footprint OFF.
     - '--set-env-vars=GCP_PROJECT=$PROJECT_ID,SIGNAL_MODE=msi_orderblock'
+    # Dźwignia pod stały margin 10 USDT (dopisanie — nie nadpisuje innych env).
+    - '--update-env-vars=MSI_DYNAMIC_LEVERAGE=true,MSI_TARGET_MARGIN_USDT=10'
     - '--update-secrets'
     - 'BYBIT_API_KEY=bybit-api-key:latest,BYBIT_API_SECRET=bybit-api-secret:latest'
 

@@ -134,10 +134,23 @@ def log_order_placed(
     price_at_placement: Optional[float] = None,
     bid_at_placement: Optional[float] = None,
     ask_at_placement: Optional[float] = None,
+    leverage_context: Optional[Dict[str, Any]] = None,
 ) -> None:
     """ORDER_PLACED — faktyczne poziomy po tick rounding (bot_service)."""
     now = datetime.now(timezone.utc)
     mf = market_features or {}
+    raw: Dict[str, Any] = {
+        "source": "bot_service",
+        "trade_event_id": event_id,
+        "order_id": order_id,
+        "planned_tp_price": tp,
+        "placed_marketable": placed_marketable,
+        "price_at_placement": price_at_placement,
+        "bid_at_placement": bid_at_placement,
+        "ask_at_placement": ask_at_placement,
+    }
+    if leverage_context:
+        raw.update(leverage_context)
     row = {
         "event_id": str(uuid.uuid4()),
         "event_type": "ORDER_PLACED",
@@ -159,16 +172,7 @@ def log_order_placed(
         "delta": mf.get("delta") or mf.get("delta_last"),
         "trade_event_id": event_id,
         "trade_order_id": order_id,
-        "raw_context": coerce_raw_context_dict({
-            "source": "bot_service",
-            "trade_event_id": event_id,
-            "order_id": order_id,
-            "planned_tp_price": tp,
-            "placed_marketable": placed_marketable,
-            "price_at_placement": price_at_placement,
-            "bid_at_placement": bid_at_placement,
-            "ask_at_placement": ask_at_placement,
-        }),
+        "raw_context": coerce_raw_context_dict(raw),
     }
     _submit_row(row)
 

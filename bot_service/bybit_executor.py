@@ -579,3 +579,107 @@ class BybitExecutor:
         except Exception as e:
             logger.error(f"Błąd podczas pobierania aktualnych cen: {e}")
             return {}
+
+    def fetch_leverage_filter(self, symbol: str) -> Optional[Dict[str, float]]:
+        """
+        Public GET /v5/market/instruments-info → leverageFilter.
+        Zwraca dict min/max/step albo None.
+        """
+        api_symbol = symbol.replace(".P", "")
+        try:
+            result = self._send_request(
+                "GET",
+                "/v5/market/instruments-info",
+                params={"category": "linear", "symbol": api_symbol},
+            )
+            items = result.get("list") or []
+            if not items:
+                return None
+            lf = items[0].get("leverageFilter") or {}
+            return {
+                "min_leverage": float(lf.get("minLeverage", 1) or 1),
+                "max_leverage": float(lf["maxLeverage"]),
+                "leverage_step": float(lf.get("leverageStep", 1) or 1),
+            }
+        except Exception as e:
+            logger.warning(
+                "[%s] fetch_leverage_filter failed: %s", api_symbol, e
+            )
+            return None
+
+    def fetch_risk_tier1(self, symbol: str) -> Optional[Dict[str, float]]:
+        """
+        Public GET /v5/market/risk-limit → tier isLowestRisk=1 (poziom 1).
+        """
+        api_symbol = symbol.replace(".P", "")
+        try:
+            result = self._send_request(
+                "GET",
+                "/v5/market/risk-limit",
+                params={"category": "linear", "symbol": api_symbol},
+            )
+            items = result.get("list") or []
+            tier1 = None
+            for row in items:
+                if int(row.get("isLowestRisk", 0) or 0) == 1:
+                    tier1 = row
+                    break
+            if tier1 is None and items:
+                # fallback: najniższe id
+                tier1 = sorted(items, key=lambda r: int(r.get("id", 10**9) or 10**9))[0]
+            if not tier1:
+                return None
+            mm_raw = tier1.get("maintenanceMargin")
+            ded_raw = tier1.get("mmDeduction") or 0
+            max_lev = tier1.get("maxLeverage")
+            return {
+                "maintenance_margin": float(mm_raw),
+                "mm_deduction": float(ded_raw) if ded_raw not in ("", None) else 0.0,
+                "max_leverage": float(max_lev) if max_lev not in ("", None) else None,
+            }
+        except Exception as e:
+            logger.warning("[%s] fetch_risk_tier1 failed: %s", api_symbol, e)
+            return None
+
+    def set_leverage(self, symbol: str, leverage: float) -> bool:
+        """
+        POST /v5/position/set-leverage (buy=sell).
+        retCode 110043 (leverage not modified) → True.
+        Inny błąd → False (caller nie blokuje zlecenia).
+        """
+        api_symbol = symbol.replace(".P", "")
+        # Bybit oczekuje stringa; zachowaj rozsądną precyzję kroku
+        lev_str = format(float(leverage), "f").rstrip("0").rstrip(".") or "1"
+        payload = {
+            "category": "linear",
+            "symbol": api_symbol,
+            "buyLeverage": lev_str,
+            "sellLeverage": lev_str,
+        }
+        logger.info("[%s] set-leverage → %sx", api_symbol, lev_str)
+        try:
+            self._send_request("POST", "/v5/position/set-leverage", params=payload)
+            logger.info("[%s] set-leverage OK (%sx)", api_symbol, lev_str)
+            return True
+        except BybitAPIError as e:
+            if e.ret_code == 110043:
+                logger.info(
+                    "[%s] set-leverage: leverage not modified (110043) — OK, lev=%s",
+                    api_symbol,
+                    lev_str,
+                )
+                return True
+            logger.warning(
+                "[%s] set-leverage FAILED code=%s msg=%s — kontynuuję z obecną dźwignią",
+                api_symbol,
+                e.ret_code,
+                e.ret_msg,
+            )
+            return False
+        except Exception as e:
+            logger.warning(
+                "[%s] set-leverage FAILED: %s — kontynuuję z obecną dźwignią",
+                api_symbol,
+                e,
+            )
+            return False

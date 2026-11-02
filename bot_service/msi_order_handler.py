@@ -35,6 +35,7 @@ from bot_service.bot_logic import (
     safe_float,
 )
 from bot_service.bybit_executor import BybitExecutor
+from bot_service.msi_dynamic_leverage import apply_dynamic_leverage_before_order
 from bot_service.orderblock_bq_logger import log_order_placed, log_rejected_failed_break
 
 logger = logging.getLogger(__name__)
@@ -612,6 +613,30 @@ async def _place_msi_limit_gtc(
     _submit_signal_analytics(analysis_data, event_id)
 
     try:
+        # Dźwignia pod stały margin (env MSI_DYNAMIC_LEVERAGE) — PRZED order/create.
+        # Qty / risk bez zmian; przy false lub błędzie API — bez blokady zlecenia.
+        leverage_context: Dict[str, Any] = {}
+        try:
+            lev_plan = await asyncio.to_thread(
+                apply_dynamic_leverage_before_order,
+                executor,
+                symbol=symbol,
+                qty=prepared.calculated_qty,
+                entry=f_entry,
+                sl=f_sl,
+                is_long=prepared.is_long,
+                event_id=event_id,
+            )
+            leverage_context = lev_plan.as_raw_context()
+        except Exception as lev_err:
+            log_struct(
+                "warning",
+                "msi_place",
+                f"dynamic leverage failed — kontynuuję z obecną dźwignią: {lev_err}",
+                symbol=symbol,
+                event_id=event_id,
+            )
+
         async def _place() -> Optional[Dict[str, str]]:
             return await executor.place_order(
                 symbol=symbol,
@@ -723,6 +748,7 @@ async def _place_msi_limit_gtc(
                 price_at_placement=last_price,
                 bid_at_placement=bid_price,
                 ask_at_placement=ask_price,
+                leverage_context=leverage_context,
             )
         else:
             await asyncio.to_thread(
