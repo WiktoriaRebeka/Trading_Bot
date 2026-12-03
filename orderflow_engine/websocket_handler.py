@@ -51,9 +51,10 @@ class OrderBookThrottler:
 class MultiConnectionWSManager:
     SYMBOLS_PER_WS_BATCH = 10
 
-    def __init__(self, symbols: List[str], metrics_processor):
+    def __init__(self, symbols: List[str], metrics_processor, liq_bq=None):
         self.symbols = symbols
         self.processor = metrics_processor
+        self._liq_bq = liq_bq
         self.is_running = True
         self._ob_delta_min_sec = float(os.environ.get("WS_ORDERBOOK_DELTA_MIN_SEC", "0.35"))
         self.ob_delta_throttler = OrderBookThrottler(throttle_seconds=self._ob_delta_min_sec)
@@ -68,6 +69,7 @@ class MultiConnectionWSManager:
         self._msg_count_per_conn: Dict[int, int] = {}
         self._raw_msg_count: int = 0
         self._raw_msg_count_per_conn: Dict[int, int] = {}
+        self._ws_down_since: Dict[int, float] = {}
 
     def connection_count(self) -> int:
         return len(self._subscribe_confirmed)
@@ -85,6 +87,29 @@ class MultiConnectionWSManager:
         ev = self._subscribe_confirmed.get(connection_id)
         if ev is not None and not ev.is_set():
             ev.set()
+
+    def _note_ws_down(self, connection_id: int) -> None:
+        """Sam odczyt czasu zerwania. Nie zmienia ponownego łączenia."""
+        try:
+            if connection_id not in self._ws_down_since:
+                self._ws_down_since[connection_id] = time.time()
+        except Exception as exc:
+            logger.error("[WS-GAP] note failed conn=%s: %s", connection_id, exc)
+
+    def _log_ws_gap(self, connection_id: int, symbols_batch: List[str]) -> None:
+        try:
+            started = self._ws_down_since.pop(connection_id, None)
+            if started is None:
+                return
+            logger.info(
+                "[WS-GAP] conn=%s from=%s to=%s symbols=%s",
+                connection_id,
+                time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(started)),
+                time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time())),
+                ",".join(symbols_batch),
+            )
+        except Exception as exc:
+            logger.error("[WS-GAP] log failed conn=%s: %s", connection_id, exc)
 
     async def start_all_connections(self):
         spc = self.SYMBOLS_PER_WS_BATCH
@@ -172,6 +197,7 @@ class MultiConnectionWSManager:
                             )
                             if data.get("success"):
                                 self._mark_subscribe_confirmed(connection_id)
+                                self._log_ws_gap(connection_id, symbols_batch)
                         elif "topic" in data:
                             await self._process_message(data, connection_id)
                 finally:
@@ -179,6 +205,8 @@ class MultiConnectionWSManager:
         except Exception as e:
             logger.error(f"[Conn-{connection_id}] Błąd: {e}")
             raise
+        finally:
+            self._note_ws_down(connection_id)
 
     async def _process_message(self, data: dict, connection_id: int):
         """Główny punkt wejścia dla danych z giełdy."""
@@ -249,6 +277,11 @@ class MultiConnectionWSManager:
         elif topic.startswith("allLiquidation."):
             items = payload if isinstance(payload, list) else [payload]
             for liq in items:
+                if self._liq_bq is not None:
+                    try:
+                        self._liq_bq.enqueue_liquidation(liq, data.get("ts"), symbol)
+                    except Exception as exc:
+                        logger.error("[LIQ-BQ] ERROR %s", exc)
                 liq_symbol = liq.get("s") or liq.get("symbol", "unknown")
                 raw_t = liq.get("T", liq.get("updatedTime", time.time() * 1000))
                 try:
@@ -359,6 +392,11 @@ class MultiConnectionWSManager:
                 open_interest=open_interest,
                 volume_24h=volume_24h,
             )
+            if self._liq_bq is not None:
+                try:
+                    self._liq_bq.note_ticker(symbol, pl)
+                except Exception as exc:
+                    logger.error("[LIQ-BQ] ERROR %s", exc)
             await self._trigger_evaluation(symbol)
 
     async def _trigger_evaluation(self, symbol: str):

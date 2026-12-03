@@ -8,6 +8,7 @@ from typing import Any, Optional
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import JSONResponse
 
+from orderflow_engine.liq_bq_logger import LiqBqLogger
 from orderflow_engine.websocket_handler import MultiConnectionWSManager
 from orderflow_engine.metrics_processor import OrderFlowMetrics
 from orderflow_engine.config_symbols import ALL_SYMBOLS_FOR_WS
@@ -263,6 +264,7 @@ async def run_msi_bootstrap_parallel(processor: OrderFlowMetrics) -> None:
 async def lifespan(app: FastAPI):
     global METRICS_PROCESSOR, CONTEXT_BUILDER, VP_FETCHER
     ws_manager = None
+    liq_logger = None
     try:
         logger.info("🚀 Starting OrderFlow Engine V7.5...")
         if not await asyncio.to_thread(initialize_firebase):
@@ -283,7 +285,17 @@ async def lifespan(app: FastAPI):
             footprint_alerts_enabled(),
         )
         CONTEXT_BUILDER = SignalContextBuilder(METRICS_PROCESSOR)
-        ws_manager = MultiConnectionWSManager(symbols=ALL_SYMBOLS_FOR_WS, metrics_processor=METRICS_PROCESSOR)
+        try:
+            liq_logger = LiqBqLogger()
+            liq_logger.start()
+        except Exception as exc:
+            logger.error("[LIQ-BQ] ERROR %s", exc, exc_info=True)
+            liq_logger = None
+        ws_manager = MultiConnectionWSManager(
+            symbols=ALL_SYMBOLS_FOR_WS,
+            metrics_processor=METRICS_PROCESSOR,
+            liq_bq=liq_logger,
+        )
         asyncio.create_task(ws_manager.start_all_connections())
 
         asyncio.create_task(run_msi_bootstrap_parallel(METRICS_PROCESSOR))
@@ -298,6 +310,11 @@ async def lifespan(app: FastAPI):
     MsiStatePersister.stop()
     if ws_manager is not None:
         ws_manager.is_running = False
+    if liq_logger is not None:
+        try:
+            await asyncio.to_thread(liq_logger.flush_and_stop, 5.0)
+        except Exception as exc:
+            logger.error("[LIQ-BQ] ERROR %s", exc)
     if VP_FETCHER is not None:
         await VP_FETCHER.close()
 
